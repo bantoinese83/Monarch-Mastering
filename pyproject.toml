@@ -1,0 +1,28 @@
+[project]
+name = "mastering-app"
+version = "1.0.0"
+description = "Monarch Mastering — FastAPI backend + static mastering UI"
+readme = "README.md"
+requires-python = ">=3.11"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+src = ["backend", "tests"]
+
+[tool.ruff.lint]
+select = [
+  "E",
+  "F",
+  "I",
+  "UP",
+  "B",
+  "SIM",
+]
+# FastAPI dependency injection uses `Depends()` / `File()` in parameter defaults by design.
+[tool.ruff.lint.per-file-ignores]
+"backend/main.py" = ["B008"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
