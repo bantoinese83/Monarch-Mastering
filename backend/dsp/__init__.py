@@ -44,6 +44,7 @@ from .saturation import (
 from .stereo import (
     apply_mono_bass,
     apply_stereo_width,
+    apply_stereo_width_split,
 )
 
 __all__ = [
@@ -53,7 +54,7 @@ __all__ = [
     "jit_hard_clip", "jit_exciter", "jit_release_smooth",
     "compress_band", "multiband_compress", "lookahead_limit", "apply_dynamic_eq",
     "apply_parallel_saturation", "apply_air_shelf", "apply_exciter",
-    "apply_stereo_width", "apply_mono_bass",
+    "apply_stereo_width", "apply_stereo_width_split", "apply_mono_bass",
     "measure_loudness", "measure_true_peak", "measure_dynamic_range",
     "measure_stereo_width_pct", "tpdf_dither", "remove_dc",
     "peak_normalize", "generate_spectrogram",

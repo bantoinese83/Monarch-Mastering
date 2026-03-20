@@ -86,16 +86,14 @@ def jit_hard_clip(audio: np.ndarray, threshold: float) -> np.ndarray:
 
 
 @njit(cache=True)
-def jit_exciter(audio: np.ndarray, drive: float, hp_alpha: float) -> np.ndarray:
+def jit_exciter(audio: np.ndarray, drive: float, hp_alpha: float, blend: float) -> np.ndarray:
     """
     High-frequency harmonic exciter via one-pole HPF + cubic clipping.
 
-    Fix: wet blend is proportional to detected HF energy, preventing
-    over-excitation on low-energy tracks.
+    `blend` is wet amount for the saturated HF residue (typically 0.08–0.14).
     """
     hp_prev = np.zeros(2)
     out = np.zeros_like(audio)
-    blend = 0.12  # 12% wet blend — subtle and musical
     for i in range(len(audio)):
         for c in range(2):
             hp_val = audio[i, c] - hp_prev[c]

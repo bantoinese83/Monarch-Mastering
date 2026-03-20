@@ -302,11 +302,36 @@ async def export_mp3(
 
 
 
-app.mount(
-    "/",
-    StaticFiles(directory=str(settings.BASE_DIR / "frontend"), html=True),
-    name="frontend",
-)
+def _mount_frontend_spa() -> None:
+    """Serve Vite production build (`frontend/dist`) with SPA fallback."""
+    dist = (settings.BASE_DIR / "frontend" / "dist").resolve()
+    index = dist / "index.html"
+    if not index.is_file():
+        logger.warning(
+            "Frontend bundle missing at %s — API only. Build UI: cd frontend && npm run build",
+            index,
+        )
+        return
+
+    assets = dist / "assets"
+    if assets.is_dir():
+        app.mount("/assets", StaticFiles(directory=str(assets)), name="frontend_assets")
+
+    @app.get("/{spa_path:path}", include_in_schema=False)
+    async def spa_catch_all(spa_path: str) -> FileResponse:
+        if spa_path.startswith("api"):
+            raise HTTPException(status_code=404, detail="Not found")
+        target = (dist / spa_path).resolve()
+        try:
+            target.relative_to(dist)
+        except ValueError as e:
+            raise HTTPException(status_code=404, detail="Not found") from e
+        if spa_path and target.is_file():
+            return FileResponse(target)
+        return FileResponse(index)
+
+
+_mount_frontend_spa()
 
 if __name__ == "__main__":
     import uvicorn

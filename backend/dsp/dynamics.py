@@ -1,18 +1,17 @@
 """
 dynamics.py — Compression, limiting, and dynamic EQ.
 
-Bug-fixes vs prior version:
-  - _suppress_resonance: axis=1 issue in mean — now correctly produces [N] mono
-    before ballistics, then broadcasts correctly to [N, 2]
-  - lookahead_limit: delay_samples guard (must be >= 1 to avoid minimum_filter1d crash)
-  - pyloudnorm normalize guard moved here (caller should guard for -inf LUFS)
+Fixes / improvements:
+  - lookahead_limit: true lookahead via forward peak envelope (no np.roll wrap glitch)
+  - multiband_compress: capped RMS makeup when bands are quieter than dry sum
+  - apply_dynamic_eq: extra HF band for sibilance control (fast ballistics)
 """
 
 from __future__ import annotations
 
 import numpy as np
 import scipy.signal as sig
-from scipy.ndimage import minimum_filter1d
+from scipy.ndimage import maximum_filter1d
 
 from .filters import butter_filter, lr4_filter
 from .jit_kernels import jit_ballistics, jit_release_smooth
@@ -66,11 +65,10 @@ def multiband_compress(audio: np.ndarray, rate: int, cfg) -> np.ndarray:
     3-band Linkwitz-Riley crossover + per-band compression.
 
     Bands are recombined phase-coherently after processing.
-    Per-band attack/release tuning for natural-sounding dynamics:
-      Low: slow attack (transients preserved)
-      Mid: medium attack
-      High: fast attack (sibilance control)
+    Capped RMS makeup restores level lost to compression without overcooking.
     """
+    rms_in = float(np.sqrt(np.mean(audio ** 2) + cfg.epsilon))
+
     low = lr4_filter(audio, cfg.mb_cross_low_hz, rate, "lp")
     rem = lr4_filter(audio, cfg.mb_cross_low_hz, rate, "hp")
     mid = lr4_filter(rem, cfg.mb_cross_high_hz, rate, "lp")
@@ -85,37 +83,66 @@ def multiband_compress(audio: np.ndarray, rate: int, cfg) -> np.ndarray:
         epsilon=cfg.epsilon,
     )
 
-    low_out  = compress_band(low,  threshold_db=cfg.mb_low_thresh_db,
-                             attack_ms=50.0, release_ms=300.0, **base_kwargs)
-    mid_out  = compress_band(mid,  threshold_db=cfg.mb_mid_thresh_db,
-                             attack_ms=cfg.comp_attack_ms, release_ms=cfg.comp_release_ms, **base_kwargs)
-    high_out = compress_band(high, threshold_db=cfg.mb_high_thresh_db,
-                             attack_ms=10.0, release_ms=80.0, **base_kwargs)
+    low_out = compress_band(
+        low,
+        threshold_db=cfg.mb_low_thresh_db,
+        attack_ms=cfg.mb_low_attack_ms,
+        release_ms=cfg.mb_low_release_ms,
+        **base_kwargs,
+    )
+    mid_out = compress_band(
+        mid,
+        threshold_db=cfg.mb_mid_thresh_db,
+        attack_ms=cfg.mb_mid_attack_ms,
+        release_ms=cfg.mb_mid_release_ms,
+        **base_kwargs,
+    )
+    high_out = compress_band(
+        high,
+        threshold_db=cfg.mb_high_thresh_db,
+        attack_ms=cfg.mb_high_attack_ms,
+        release_ms=cfg.mb_high_release_ms,
+        **base_kwargs,
+    )
 
-    return low_out + mid_out + high_out
+    out = low_out + mid_out + high_out
+    rms_out = float(np.sqrt(np.mean(out ** 2) + cfg.epsilon))
+    cap = 10.0 ** (cfg.mb_makeup_max_db / 20.0)
+    if rms_out > cfg.epsilon and rms_in > cfg.epsilon and cfg.mb_makeup_max_db > 0.0:
+        g = float(np.clip(rms_in / rms_out, 1.0, cap))
+        out *= g
+    return out
 
 
 def apply_dynamic_eq(audio: np.ndarray, rate: int, cfg) -> np.ndarray:
     """
-    Dynamic EQ — suppresses resonant build-up at two key problem frequencies.
+    Dynamic EQ — tames room resonances and harsh ess when those bands spike.
 
-    Targets:
-      250 Hz  — boomy low-mid build-up (common in untreated rooms)
-      3200 Hz — harsh piezo/presence range (harsh upper mids)
-
-    Only activates when the band is genuinely too loud (above threshold).
+    Bands: 250 Hz mud, 3.2 kHz presence, ~6.5 kHz sibilance (faster ballistics).
     """
     audio = _suppress_resonance(
-        audio, rate,
+        audio,
+        rate,
         freq=250.0,
         threshold_db=cfg.dynamic_eq_threshold_db - 2.0,
         ratio=cfg.dynamic_eq_ratio,
     )
     audio = _suppress_resonance(
-        audio, rate,
+        audio,
+        rate,
         freq=3200.0,
         threshold_db=cfg.dynamic_eq_threshold_db,
         ratio=cfg.dynamic_eq_ratio,
+    )
+    audio = _suppress_resonance(
+        audio,
+        rate,
+        freq=cfg.sibilance_freq_hz,
+        threshold_db=cfg.sibilance_threshold_db,
+        ratio=cfg.sibilance_ratio,
+        attack_ms=3.0,
+        release_ms=42.0,
+        bandwidth_oct=0.22,
     )
     return audio
 
@@ -126,68 +153,73 @@ def _suppress_resonance(
     freq: float,
     threshold_db: float,
     ratio: float,
+    attack_ms: float = 15.0,
+    release_ms: float = 150.0,
+    bandwidth_oct: float = 0.2,
 ) -> np.ndarray:
     """
     Gain-rides a narrow bandpass region to pull down resonant peaks.
 
     Detection is mono; gain reduction is applied in stereo (linked).
-    Fix: correct axis handling — mean reduces [N,2] → [N] before ballistics.
     """
-    # Guard against Nyquist violation
     nyq = rate / 2.0
-    f_lo = min(freq * 0.8, nyq * 0.9)
-    f_hi = min(freq * 1.2, nyq * 0.95)
+    f_lo = max(freq * (1.0 - bandwidth_oct), 20.0)
+    f_hi = min(freq * (1.0 + bandwidth_oct), nyq * 0.95)
+    if f_lo >= f_hi * 0.98:
+        return audio
 
     det_sos = sig.butter(2, [f_lo, f_hi], btype="bandpass", fs=rate, output="sos")
     det_sig = sig.sosfiltfilt(det_sos, audio, axis=0)  # [N, 2]
 
-    # Mono RMS from stereo detection signal → [N]
     rms = np.sqrt(np.mean(det_sig ** 2, axis=1) + 1e-10)
     rms_db = 20.0 * np.log10(rms + 1e-10)
 
-    # Gain reduction curve [N] — always <= 0
     gr_db = np.where(
         rms_db > threshold_db,
         (threshold_db - rms_db) * (1.0 - 1.0 / ratio),
         0.0,
     )
 
-    # Smooth with ballistics
-    atk_c = np.exp(-1.0 / max(1.0, 15.0 * rate / 1000.0))
-    rel_c = np.exp(-1.0 / max(1.0, 150.0 * rate / 1000.0))
-    smoothed_gr = jit_ballistics(gr_db, atk_c, rel_c)  # [N]
+    atk_c = np.exp(-1.0 / max(1.0, attack_ms * rate / 1000.0))
+    rel_c = np.exp(-1.0 / max(1.0, release_ms * rate / 1000.0))
+    smoothed_gr = jit_ballistics(gr_db, atk_c, rel_c)
 
-    # Apply to stereo signal via broadcast [N] → [N, 2]
     return audio * (10.0 ** (smoothed_gr / 20.0))[:, np.newaxis]
 
 
 def lookahead_limit(audio: np.ndarray, rate: int, cfg) -> np.ndarray:
     """
-    4x oversampled true-peak lookahead limiter (ITU-R BS.1770 compliant).
+    Oversampled true-peak lookahead limiter.
 
-    Fix: guard delay_samples >= 1 to prevent minimum_filter1d crash.
-    Fix: final hard-clip pass to guarantee no samples exceed ceiling.
+    Uses a forward peak envelope (no time-domain wrap) so transients are caught
+    before they hit the ceiling, then a release-smoothed gain trajectory.
     """
     os_factor = cfg.limiter_oversampling
 
     audio_os = sig.resample_poly(audio, os_factor, 1) if os_factor > 1 else audio.copy()
-    rate_os  = rate * os_factor if os_factor > 1 else rate
+    rate_os = rate * os_factor if os_factor > 1 else rate
 
-    ceiling       = 10.0 ** (cfg.target_peak_db / 20.0)
+    ceiling = 10.0 ** (cfg.target_peak_db / 20.0)
     delay_samples = max(1, int(cfg.limiter_lookahead_ms * rate_os / 1000.0))
-    rel_c         = np.exp(-1.0 / max(1.0, cfg.limiter_release_ms * rate_os / 1000.0))
+    rel_c = np.exp(-1.0 / max(1.0, cfg.limiter_release_ms * rate_os / 1000.0))
 
-    peaks        = np.max(np.abs(audio_os), axis=1)
-    target_gain  = np.where(peaks > ceiling, ceiling / (peaks + cfg.epsilon), 1.0)
-    target_gain  = minimum_filter1d(target_gain, size=delay_samples, mode="constant", cval=1.0)
-    smooth_gain  = jit_release_smooth(target_gain, rel_c)
+    peaks = np.max(np.abs(audio_os), axis=1)
+    d = delay_samples
+    forward_peak = (
+        peaks
+        if d <= 1
+        else maximum_filter1d(peaks, size=d, mode="nearest", origin=-(d // 2))
+    )
 
-    shifted      = np.roll(audio_os, -delay_samples, axis=0)
-    limited_os   = shifted * smooth_gain[:, np.newaxis]
+    target_gain = np.where(
+        forward_peak > ceiling,
+        ceiling / (forward_peak + cfg.epsilon),
+        1.0,
+    )
+    smooth_gain = jit_release_smooth(target_gain, rel_c)
+    limited_os = audio_os * smooth_gain[:, np.newaxis]
 
-    # Downsample back
     limited = sig.resample_poly(limited_os, 1, os_factor) if os_factor > 1 else limited_os
 
-    # Final safety hard clip — guarantees no inter-sample peak violation
     np.clip(limited, -ceiling, ceiling, out=limited)
     return limited

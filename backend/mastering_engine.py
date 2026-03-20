@@ -1,14 +1,16 @@
 """
-mastering_engine.py — SOTA v6.0 Mastering Pipeline Orchestrator.
+mastering_engine.py — Mastering pipeline orchestrator (v7).
 
-This file owns only one thing: the order of operations.
-Every DSP primitive lives in backend/dsp/*.
+Order of operations only; DSP lives in backend/dsp/*.
 
-Bug-fixes vs prior version:
-  - LUFS guard: catches -inf loudness (near-silence) before pyloudnorm normalize
-  - Spectrogram: wrapped in try/except so it never crashes a render
-  - Gain staging: two-pass approach (pre-clip headroom then post-limit LUFS verify)
-  - config.py compatibility: mastering_config fields now match settings fields exactly
+Quality notes (v8):
+  - LUFS fallback uses peak dBFS (`lufs_fallback_peak_db`), not LUFS-as-peak.
+  - Mel spectrograms for UI (orig + master), non-fatal on failure.
+  - Multiband: capped RMS makeup; dynamic EQ adds fast HF sibilance control.
+  - Limiter: forward peak envelope (no np.roll wrap); true-peak on oversampled path.
+  - Shelves/tilt: zero-phase along time; optional side-only shelf for width/air.
+  - Stereo width: bandsplit above `stereo_width_split_hz` (LF stable).
+  - Saturation: configurable dry/tube/tape mix; exciter wet level tunable.
 
 Pipeline:
   1.  DC Removal & Pre-headroom normalize
@@ -30,6 +32,7 @@ from __future__ import annotations
 import logging
 import time
 import warnings
+from pathlib import Path
 
 import librosa
 import numpy as np
@@ -43,9 +46,11 @@ from .dsp import (
     apply_mono_bass,
     apply_parallel_saturation,
     apply_stereo_width,
+    apply_stereo_width_split,
     butter_filter,
     decode_ms,
     encode_ms,
+    generate_spectrogram,
     high_shelf,
     jit_hard_clip,
     lookahead_limit,
@@ -90,7 +95,7 @@ class MasteringEngine:
         # ── Load ──────────────────────────────────────────────────────────────
         audio, rate = self._load(input_path)
         initial_lufs = measure_loudness(audio, rate)
-
+        self._try_spectrogram(audio, rate, output_path, suffix="_orig.png")
 
         # ── Pre-processing ────────────────────────────────────────────────────
         audio = remove_dc(audio)
@@ -98,7 +103,14 @@ class MasteringEngine:
 
         # ── Stage 1: Parallel Harmonic Saturation ─────────────────────────────
         logger.info("Stage 1: Parallel (Tube + Tape) Saturation Blend")
-        audio = apply_parallel_saturation(audio, cfg.tube_drive_db, cfg.tape_drive_db)
+        audio = apply_parallel_saturation(
+            audio,
+            cfg.tube_drive_db,
+            cfg.tape_drive_db,
+            dry=cfg.sat_dry,
+            tube_wet=cfg.sat_tube_wet,
+            tape_wet=cfg.sat_tape_wet,
+        )
 
         # ── Stage 2: Dynamic EQ (Resonance Control) ───────────────────────────
         logger.info("Stage 2: Dynamic EQ & Resonance Suppression")
@@ -116,10 +128,17 @@ class MasteringEngine:
 
         # ── Stage 5: Stereo Width ─────────────────────────────────────────────
         logger.info("Stage 5: High-Frequency Excitation & Imaging")
-        audio = apply_stereo_width(audio, cfg.stereo_width)
+        if cfg.stereo_width_split_hz <= 0:
+            audio = apply_stereo_width(audio, cfg.stereo_width)
+        else:
+            audio = apply_stereo_width_split(
+                audio, rate, cfg.stereo_width, cfg.stereo_width_split_hz
+            )
 
         # ── Stage 5b: HF Exciter ──────────────────────────────────────────────
-        audio = apply_exciter(audio, rate, cfg.exciter_drive, cfg.exciter_hp_hz)
+        audio = apply_exciter(
+            audio, rate, cfg.exciter_drive, cfg.exciter_hp_hz, cfg.exciter_wet
+        )
 
         # ── Stage 5c: Air Shelf ───────────────────────────────────────────────
         audio = apply_air_shelf(audio, rate, cfg.air_shelf_gain_db, cfg.air_shelf_hz)
@@ -139,10 +158,11 @@ class MasteringEngine:
         # ── Stage 8: Verify LUFS (catches any post-clipper loudness creep) ────
         audio = self._normalize_loudness(audio, rate, cfg.target_lufs)
 
+        self._try_spectrogram(audio, rate, output_path, suffix="_master.png")
+
         # ── Stage 9: Dither ───────────────────────────────────────────────────
         if cfg.apply_dither and cfg.output_bit_depth < 32:
             audio = tpdf_dither(audio, cfg.output_bit_depth)
-
 
         # ── Measure & Write ───────────────────────────────────────────────────
         stats    = self._measure(audio, rate, initial_lufs)
@@ -169,10 +189,12 @@ class MasteringEngine:
         """EQ in the Mid/Side domain: HPF, tilt, high shelf on Mid; HPF on Side."""
         cfg = self.cfg
         mid, side = encode_ms(audio)
-        mid  = butter_filter(mid, cfg.hpf_mid_hz, rate, "hp")
+        mid = butter_filter(mid, cfg.hpf_mid_hz, rate, "hp")
         side = butter_filter(side, cfg.hpf_side_hz, rate, "hp")
-        mid  = tilt_filter(mid, rate, cfg.tilt_gain_db, f0=cfg.tilt_f0_hz)
-        mid  = high_shelf(mid, cfg.high_shelf_hz, rate, cfg.high_shelf_gain_db)
+        mid = tilt_filter(mid, rate, cfg.tilt_gain_db, f0=cfg.tilt_f0_hz)
+        mid = high_shelf(mid, cfg.high_shelf_hz, rate, cfg.high_shelf_gain_db)
+        if cfg.side_shelf_gain_db >= 0.01:
+            side = high_shelf(side, cfg.side_shelf_hz, rate, cfg.side_shelf_gain_db)
         return decode_ms(mid, side)
 
     def _normalize_loudness(
@@ -191,7 +213,9 @@ class MasteringEngine:
                 f"Integrated LUFS is {'−∞' if not np.isfinite(lufs) else f'{lufs:.1f}'} — "
                 "falling back to peak normalisation."
             )
-            return peak_normalize(audio, target_lufs, epsilon=self.cfg.epsilon)
+            return peak_normalize(
+                audio, self.cfg.lufs_fallback_peak_db, epsilon=self.cfg.epsilon
+            )
 
         # Suppress pyloudnorm's "possible clipped samples" warning — we handle it
         with warnings.catch_warnings():
@@ -213,4 +237,22 @@ class MasteringEngine:
         """Write mastered audio to disk as 24-bit PCM WAV for maximum fidelity."""
         subtype = "PCM_16" if self.cfg.output_bit_depth == 16 else "PCM_24"
         sf.write(output_path, audio, rate, subtype=subtype)
+
+    def _try_spectrogram(
+        self, audio: np.ndarray, rate: int, output_path: str, suffix: str
+    ) -> None:
+        """Write Mel-spectrogram PNG next to the WAV; skip on failure."""
+        try:
+            cfg = self.cfg
+            path = str(Path(output_path).with_suffix("")) + suffix
+            generate_spectrogram(
+                audio,
+                rate,
+                output_path=path,
+                n_mels=cfg.spec_n_mels,
+                fmax=cfg.spec_fmax,
+                dpi=cfg.spec_dpi,
+            )
+        except Exception as exc:
+            logger.warning("Spectrogram skipped: %s", exc)
 

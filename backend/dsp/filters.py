@@ -78,4 +78,9 @@ def high_shelf(
         a1 = -2 * ((A - 1) + (A + 1) * np.cos(w0))
         a2 = (A + 1) + (A - 1) * np.cos(w0) - 2 * np.sqrt(A) * alpha
 
-    return sig.lfilter([b0 / a0, b1 / a0, b2 / a0], [1.0, a1 / a0, a2 / a0], data)
+    # SOS + zero-phase along time (axis 0). lfilter defaulted to axis=-1, which
+    # incorrectly filtered across L/R channels for [N, 2] stereo buffers.
+    b = [b0 / a0, b1 / a0, b2 / a0]
+    a_coef = [1.0, a1 / a0, a2 / a0]
+    sos = sig.tf2sos(b, a_coef)
+    return sig.sosfiltfilt(sos, data, axis=0)
