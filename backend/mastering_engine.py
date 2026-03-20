@@ -30,7 +30,6 @@ from __future__ import annotations
 import logging
 import time
 import warnings
-from pathlib import Path
 
 import librosa
 import numpy as np
@@ -39,31 +38,23 @@ import soundfile as sf
 
 from .dsp import (
     apply_air_shelf,
-    # Dynamics
     apply_dynamic_eq,
     apply_exciter,
     apply_mono_bass,
-    # Saturation / HF
     apply_parallel_saturation,
-    # Stereo
     apply_stereo_width,
-    # EQ / Filters
     butter_filter,
     decode_ms,
     encode_ms,
-    generate_spectrogram,
     high_shelf,
-    # Limiter kernel (used for single-pass clip)
     jit_hard_clip,
     lookahead_limit,
     measure_dynamic_range,
-    # Measurement & visualisation
     measure_loudness,
     measure_stereo_width_pct,
     measure_true_peak,
     multiband_compress,
     peak_normalize,
-    # Pre-processing
     remove_dc,
     tilt_filter,
     tpdf_dither,
@@ -100,8 +91,6 @@ class MasteringEngine:
         audio, rate = self._load(input_path)
         initial_lufs = measure_loudness(audio, rate)
 
-        # Spectrogram of original (non-blocking; errors are logged, not raised)
-        self._try_spectrogram(audio, rate, output_path, suffix="_orig.png")
 
         # ── Pre-processing ────────────────────────────────────────────────────
         audio = remove_dc(audio)
@@ -154,8 +143,6 @@ class MasteringEngine:
         if cfg.apply_dither and cfg.output_bit_depth < 32:
             audio = tpdf_dither(audio, cfg.output_bit_depth)
 
-        # ── Mastered Spectrogram ──────────────────────────────────────────────
-        self._try_spectrogram(audio, rate, output_path, suffix="_master.png")
 
         # ── Measure & Write ───────────────────────────────────────────────────
         stats    = self._measure(audio, rate, initial_lufs)
@@ -227,19 +214,3 @@ class MasteringEngine:
         subtype = "PCM_16" if self.cfg.output_bit_depth == 16 else "PCM_24"
         sf.write(output_path, audio, rate, subtype=subtype)
 
-    def _try_spectrogram(
-        self, audio: np.ndarray, rate: int, output_path: str, suffix: str
-    ) -> None:
-        """Attempt to generate a Mel-spectrogram PNG; silently skip on failure."""
-        try:
-            cfg = self.cfg
-            path = str(Path(output_path).with_suffix("")) + suffix
-            generate_spectrogram(
-                audio, rate,
-                output_path=path,
-                n_mels=cfg.spec_n_mels,
-                fmax=cfg.spec_fmax,
-                dpi=cfg.spec_dpi,
-            )
-        except Exception as exc:
-            logger.warning(f"Spectrogram generation skipped: {exc}")

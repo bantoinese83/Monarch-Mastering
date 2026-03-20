@@ -35,12 +35,12 @@
     <!-- MAIN INTERFACE -->
     <article class="monarch-plate">
       <!-- UPLOAD AREA -->
-      <section class="drop-zone" id="dropZone">
-        <input type="file" id="fileInput" accept="audio/*">
+      <label class="drop-zone" id="dropZone" for="fileInput">
+        <input type="file" id="fileInput" accept="audio/*" style="display: none;">
         <svg class="drop-icon" width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
         <h3 class="drop-title">DEPOSIT SOURCE AUDIO</h3>
         <p class="drop-hint">WAV, MP3, FLAC, AIFF, or OGG — up to 50 MB</p>
-      </section>
+      </label>
 
       <!-- FILE QUEUED -->
       <section class="file-bar" id="fileBar">
@@ -151,23 +151,6 @@
         </button>
       </div>
 
-      <!-- VISUALS -->
-      <div class="visual-section">
-        <div class="analyzer-box">
-          <div class="analyzer-bars" id="analyzerBars"></div>
-          <p class="progress-label analyzer-caption">Live level display</p>
-        </div>
-        <div class="spec-board">
-          <div class="spec-tile">
-            <span class="spec-tag">SOURCE</span>
-            <img id="specOrig" src="" alt="Source Spectrogram">
-          </div>
-          <div class="spec-tile">
-            <span class="spec-tag">MASTER</span>
-            <img id="specMaster" src="" alt="Master Spectrogram">
-          </div>
-        </div>
-      </div>
 
       <!-- EXPORT -->
       <div class="console-controls console-controls--export">

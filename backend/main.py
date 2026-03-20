@@ -300,22 +300,6 @@ async def export_mp3(
     return FileResponse(tmp_path, filename=mp3_name, media_type="audio/mpeg")
 
 
-@app.get("/api/spectrogram/{task_id}/{kind}")
-async def get_spectrogram(task_id: str, kind: str, session: Session = Depends(get_session)):
-    db_task = session.get(MasteringTask, task_id)
-    if not db_task:
-        raise HTTPException(status_code=404, detail="We could not find that session.")
-
-    if not db_task.output_path:
-        raise HTTPException(status_code=400, detail="Output is not ready for visuals yet.")
-
-    mastered_path = Path(db_task.output_path)
-    suffix = "_orig.png" if kind == "orig" else "_master.png"
-    spec_path = mastered_path.with_name(mastered_path.name.replace(".wav", suffix))
-
-    if spec_path.is_file():
-        return FileResponse(spec_path, media_type="image/png")
-    raise HTTPException(status_code=404, detail="Spectrogram image not found.")
 
 
 app.mount(

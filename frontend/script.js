@@ -63,18 +63,6 @@ async function checkServerHealth() {
   }
 }
 
-// ── ANALYZER SYSTEM ──
-const analyzerBars = document.getElementById('analyzerBars');
-const numSpecBars = 48;
-const specBarRefs = [];
-if (analyzerBars) {
-  for (let i = 0; i < numSpecBars; i++) {
-    const b = document.createElement('div');
-    b.className = 'analyzer-bar';
-    analyzerBars.appendChild(b);
-    specBarRefs.push(b);
-  }
-}
 
 // ── AUDIO ──
 const audioOrig = new Audio();
@@ -240,6 +228,7 @@ dropZone.addEventListener('drop', e => {
   const f = e.dataTransfer.files[0];
   if (f) setFile(f);
 });
+
 
 // ── MASTERING CORE ──
 async function startMastering() {
@@ -413,13 +402,6 @@ async function finishMastering(data) {
     widthEl.innerHTML = '—<span class="stat-unit">%</span>';
   }
 
-  const id = data.id || currentTaskId;
-  const specOrig = document.getElementById('specOrig');
-  const specMaster = document.getElementById('specMaster');
-  if (id && specOrig && specMaster) {
-    specOrig.src = `/api/spectrogram/${id}/orig`;
-    specMaster.src = `/api/spectrogram/${id}/master`;
-  }
 
   showToast('Mastering finished. Compare below or export.');
 }
@@ -468,12 +450,6 @@ function updatePlaybackAnimation() {
   drawWaveform(waveOrig, 'original', activeMode === 'original' ? progress : 0);
   drawWaveform(waveMast, 'mastered', activeMode === 'mastered' ? progress : 0);
   
-  // Real-time Analyzer simulation
-  specBarRefs.forEach(bar => {
-    const h = 5 + Math.random() * 80;
-    bar.style.height = h + '%';
-    bar.style.opacity = 0.2 + (h/100);
-  });
 
   if (isPlaying) requestAnimationFrame(updatePlaybackAnimation);
 }
@@ -574,10 +550,6 @@ function resetAll() {
   playMasterBtn.classList.remove('active');
   updateControlIcons();
 
-  const so = document.getElementById('specOrig');
-  const sm = document.getElementById('specMaster');
-  if (so) so.removeAttribute('src');
-  if (sm) sm.removeAttribute('src');
 }
 
 if (document.readyState === 'loading') {
